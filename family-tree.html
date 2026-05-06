@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Offline GEDCOM Family Tree Canvas</title>
+  <style>
+    :root { color-scheme: dark; --bg:#10131a; --panel:#171b24; --muted:#8b95a7; --text:#edf2ff; --accent:#7cc7ff; --line:#465064; --sel:#ffd166; }
+    * { box-sizing: border-box; }
+    body { margin:0; height:100vh; overflow:hidden; font:14px/1.35 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color:var(--text); background:var(--bg); }
+    #app { display:grid; grid-template-columns: 1fr 320px; grid-template-rows:auto 1fr; height:100vh; }
+    header { grid-column:1/3; display:flex; gap:10px; align-items:center; padding:10px 12px; background:#0c0f15; border-bottom:1px solid #252b37; }
+    header h1 { font-size:15px; margin:0 8px 0 0; white-space:nowrap; }
+    input, button, select { background:#222836; color:var(--text); border:1px solid #343c4e; border-radius:8px; padding:8px 10px; }
+    input[type=file] { max-width:270px; }
+    button { cursor:pointer; }
+    button:hover { background:#2b3344; }
+    #search { width:260px; }
+    #canvasWrap { position:relative; min-width:0; min-height:0; }
+    canvas { display:block; width:100%; height:100%; background:radial-gradient(circle at top left, #172033, #0f1218 55%); cursor:grab; }
+    canvas.dragging { cursor:grabbing; }
+    aside { min-width:0; overflow:auto; padding:14px; background:var(--panel); border-left:1px solid #252b37; }
+    .muted { color:var(--muted); }
+    .stat { display:grid; grid-template-columns:1fr auto; gap:6px; margin:10px 0 16px; color:var(--muted); }
+    .card { border:1px solid #2a3140; border-radius:12px; padding:12px; background:#111620; margin-bottom:12px; }
+    .name { font-size:20px; font-weight:700; margin-bottom:8px; }
+    .row { margin:7px 0; }
+    .controls { display:grid; gap:10px; }
+    .control { display:grid; grid-template-columns:1fr auto; gap:6px 10px; align-items:center; }
+    .control label { color:var(--text); font-weight:600; }
+    .control output { color:var(--muted); font-variant-numeric:tabular-nums; }
+    .control input { grid-column:1/3; width:100%; padding:0; accent-color:var(--accent); }
+    .buttonRow { display:flex; gap:8px; margin-top:10px; }
+    .buttonRow button { flex:1; }
+    .kbd { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; background:#252b37; padding:1px 5px; border-radius:5px; }
+    datalist { display:none; }
+    @media (max-width: 800px) { #app { grid-template-columns:1fr; } header { grid-column:1; flex-wrap:wrap; } aside { display:none; } }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>GEDCOM Canvas Tree</h1>
+    <input id="file" type="file" accept=".ged,.gedcom,text/plain" />
+    <input id="search" list="peopleList" placeholder="Search person…" disabled />
+    <datalist id="peopleList"></datalist>
+    <button id="fit">Fit</button>
+    <button id="reset">Reset layout</button>
+    <button id="pause">Pause</button>
+    <span class="muted">Force-directed layout · wheel zoom · drag background pan · drag people move · click details</span>
+  </header>
+  <div id="canvasWrap"><canvas id="tree"></canvas></div>
+  <aside>
+    <div class="card">
+      <strong>How to use</strong>
+      <p class="muted">Choose a local <span class="kbd">.ged</span> file. Nothing is uploaded; parsing and rendering happen entirely in this browser tab.</p>
+    </div>
+    <div id="stats" class="stat"></div>
+    <div class="card">
+      <strong>Force controls</strong>
+      <p class="muted">Changes apply live. Use <strong>Reset layout</strong> after changing initial spacing.</p>
+      <div id="controls" class="controls"></div>
+      <div class="buttonRow">
+        <button id="defaults">Defaults</button>
+        <button id="shake">Shake</button>
+      </div>
+    </div>
+    <div id="details" class="card muted">Select a person to see details.</div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('tree');
+  const ctx = canvas.getContext('2d');
+  const fileInput = document.getElementById('file');
+  const searchInput = document.getElementById('search');
+  const peopleList = document.getElementById('peopleList');
+  const details = document.getElementById('details');
+  const stats = document.getElementById('stats');
+  const fitBtn = document.getElementById('fit');
+  const resetBtn = document.getElementById('reset');
+  const pauseBtn = document.getElementById('pause');
+  const controls = document.getElementById('controls');
+  const defaultsBtn = document.getElementById('defaults');
+  const shakeBtn = document.getElementById('shake');
+
+  let ged = { people:new Map(), families:new Map() };
+  let nodes = [], edges = [], nodeById = new Map();
+  let selected = null, hovered = null, dragging = null, last = {x:0,y:0};
+  let paused = false;
+  let view = { x:0, y:0, k:1 };
+  const DEFAULT_PARAMS = {
+    nodeGap: 260,
+    componentGap: 520,
+    repulsionStrength: 1.8,
+    repulsionMax: 14,
+    spouseLength: 120,
+    childLength: 170,
+    springStrength: 0.035,
+    gravity: 0.00025,
+    damping: 0.82,
+    maxVelocity: 12
+  };
+  let params = { ...DEFAULT_PARAMS };
+
+  function resize() {
+    const r = canvas.getBoundingClientRect();
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    canvas.width = Math.round(r.width * dpr);
+    canvas.height = Math.round(r.height * dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  window.addEventListener('resize', resize); resize();
+
+  const CONTROL_DEFS = [
+    { key:'nodeGap', label:'Node spacing / repulsion distance', min:80, max:600, step:10 },
+    { key:'componentGap', label:'Component spacing', min:100, max:1200, step:20 },
+    { key:'repulsionStrength', label:'Repulsion strength', min:0, max:6, step:0.1 },
+    { key:'repulsionMax', label:'Repulsion max force', min:1, max:50, step:1 },
+    { key:'spouseLength', label:'Spouse link length', min:20, max:500, step:10 },
+    { key:'childLength', label:'Child link length', min:20, max:600, step:10 },
+    { key:'springStrength', label:'Spring strength', min:0, max:0.15, step:0.005, decimals:3 },
+    { key:'gravity', label:'Center gravity', min:0, max:0.003, step:0.00005, decimals:5 },
+    { key:'damping', label:'Damping / friction', min:0.5, max:0.98, step:0.01, decimals:2 },
+    { key:'maxVelocity', label:'Max speed', min:1, max:50, step:1 }
+  ];
+
+  function buildControls() {
+    controls.innerHTML = CONTROL_DEFS.map(def => `
+      <div class="control">
+        <label for="param-${def.key}">${esc(def.label)}</label>
+        <output id="value-${def.key}"></output>
+        <input id="param-${def.key}" type="range" min="${def.min}" max="${def.max}" step="${def.step}" value="${params[def.key]}" data-key="${def.key}">
+      </div>`).join('');
+
+    controls.querySelectorAll('input[type="range"]').forEach(input => {
+      input.addEventListener('input', () => {
+        params[input.dataset.key] = Number(input.value);
+        updateControlValues();
+      });
+    });
+    updateControlValues();
+  }
+
+  function updateControlValues() {
+    for (const def of CONTROL_DEFS) {
+      const input = document.getElementById(`param-${def.key}`);
+      const output = document.getElementById(`value-${def.key}`);
+      if (input) input.value = params[def.key];
+      if (output) output.textContent = formatParam(params[def.key], def);
+    }
+  }
+
+  function formatParam(value, def) {
+    return Number(value).toFixed(def.decimals ?? (Number.isInteger(def.step) ? 0 : 2));
+  }
+
+  function resetParams() {
+    params = { ...DEFAULT_PARAMS };
+    updateControlValues();
+  }
+
+  function shakeLayout() {
+    for (const n of nodes) {
+      n.vx += (Math.random() - 0.5) * params.maxVelocity * 2;
+      n.vy += (Math.random() - 0.5) * params.maxVelocity * 2;
+    }
+  }
+
+  buildControls();
+
+  function parseGedcom(text) {
+    const people = new Map(), families = new Map();
+    let rec = null, section = null;
+    const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+    const re = /^(\d+)\s+(?:(@[^@]+@)\s+)?([A-Za-z0-9_]+)(?:\s+(.*))?$/;
+    const cont = /^(\d+)\s+(CONC|CONT)(?:\s+(.*))?$/;
+
+    function person(id) {
+      if (!people.has(id)) people.set(id, { id, name:id, sex:'', famc:[], fams:[], birth:{}, death:{}, notes:[] });
+      return people.get(id);
+    }
+    function family(id) {
+      if (!families.has(id)) families.set(id, { id, husband:null, wife:null, children:[], marriage:{} });
+      return families.get(id);
+    }
+
+    for (const raw of lines) {
+      if (!raw.trim()) continue;
+      const c = raw.match(cont);
+      if (c && rec?.type === 'INDI' && section === 'NOTE') {
+        const p = person(rec.id); p.notes[p.notes.length - 1] = (p.notes[p.notes.length - 1] || '') + (c[2] === 'CONT' ? '\n' : '') + (c[3] || '');
+        continue;
+      }
+      const m = raw.match(re); if (!m) continue;
+      const level = +m[1], xref = m[2], tag = m[3].toUpperCase(), val = (m[4] || '').trim();
+
+      if (level === 0) {
+        section = null;
+        if (xref && tag === 'INDI') { rec = { type:'INDI', id:xref }; person(xref); }
+        else if (xref && tag === 'FAM') { rec = { type:'FAM', id:xref }; family(xref); }
+        else rec = null;
+        continue;
+      }
+      if (!rec) continue;
+
+      if (rec.type === 'INDI') {
+        const p = person(rec.id);
+        if (level === 1) {
+          section = tag;
+          if (tag === 'NAME') p.name = cleanName(val) || p.name;
+          else if (tag === 'SEX') p.sex = val;
+          else if (tag === 'FAMC' && val) p.famc.push(val);
+          else if (tag === 'FAMS' && val) p.fams.push(val);
+          else if (tag === 'NOTE') p.notes.push(val);
+        } else if (level === 2) {
+          if (section === 'BIRT' && tag === 'DATE') p.birth.date = val;
+          if (section === 'BIRT' && tag === 'PLAC') p.birth.place = val;
+          if (section === 'DEAT' && tag === 'DATE') p.death.date = val;
+          if (section === 'DEAT' && tag === 'PLAC') p.death.place = val;
+        }
+      } else if (rec.type === 'FAM') {
+        const f = family(rec.id);
+        if (level === 1) {
+          section = tag;
+          if (tag === 'HUSB') f.husband = val;
+          else if (tag === 'WIFE') f.wife = val;
+          else if (tag === 'CHIL' && val) f.children.push(val);
+        } else if (level === 2 && section === 'MARR') {
+          if (tag === 'DATE') f.marriage.date = val;
+          if (tag === 'PLAC') f.marriage.place = val;
+        }
+      }
+    }
+    return { people, families };
+  }
+
+  function cleanName(name) { return name.replace(/\//g, '').replace(/\s+/g, ' ').trim(); }
+  function years(p) { return [p.birth?.date, p.death?.date].filter(Boolean).join(' – '); }
+
+  function buildGraph() {
+    nodes = []; edges = []; nodeById = new Map();
+    const peopleArr = [...ged.people.values()];
+    const n = Math.max(1, peopleArr.length);
+    peopleArr.forEach((p, i) => addNode({ id:p.id, type:'person', person:p, label:p.name, x:Math.cos(i/n*Math.PI*2)*250, y:Math.sin(i/n*Math.PI*2)*250, vx:0, vy:0, w:150, h:50 }));
+    ged.families.forEach(f => {
+      const parents = [f.husband, f.wife].filter(id => nodeById.has(id));
+      const children = f.children.filter(id => nodeById.has(id));
+      if (!parents.length && !children.length) return;
+      const pts = [...parents, ...children].map(id => nodeById.get(id));
+      const x = pts.reduce((a,n)=>a+n.x,0)/pts.length, y = pts.reduce((a,n)=>a+n.y,0)/pts.length;
+      addNode({ id:f.id, type:'family', family:f, label:'', x, y, vx:0, vy:0, w:18, h:18 });
+      parents.forEach(id => edges.push({ a:id, b:f.id, kind:'spouse' }));
+      children.forEach(id => edges.push({ a:f.id, b:id, kind:'child' }));
+    });
+  }
+  function addNode(n) { nodes.push(n); nodeById.set(n.id, n); }
+
+  function resetLayout() {
+    buildGraph();
+    selected = null;
+    applyForceInitialLayout();
+    fit(); updateDetails(null);
+  }
+
+  function applyForceInitialLayout() {
+    const comps = components();
+    let offsetX = 0;
+
+    comps.forEach(comp => {
+      const count = comp.length;
+      const cols = Math.ceil(Math.sqrt(count));
+      const rows = Math.ceil(count / cols);
+      const width = Math.max(1, cols - 1) * params.nodeGap;
+
+      comp.forEach((n, i) => {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        // Deterministic jitter prevents perfectly identical starting points.
+        const jitterX = ((i * 37) % 41) - 20;
+        const jitterY = ((i * 53) % 41) - 20;
+        n.x = offsetX + col * params.nodeGap + jitterX;
+        n.y = row * params.nodeGap + jitterY;
+        n.vx = n.vy = 0;
+        delete n.ax; delete n.ay; delete n.level;
+      });
+
+      offsetX += width + params.componentGap;
+    });
+  }
+
+  function components() {
+    const adj = new Map(nodes.map(n => [n.id, []]));
+    edges.forEach(e => { adj.get(e.a)?.push(e.b); adj.get(e.b)?.push(e.a); });
+    const seen = new Set(), out = [];
+    for (const n of nodes) if (!seen.has(n.id)) {
+      const stack = [n.id], ids = []; seen.add(n.id);
+      while (stack.length) { const id = stack.pop(); ids.push(id); for (const nb of adj.get(id) || []) if (!seen.has(nb)) { seen.add(nb); stack.push(nb); } }
+      out.push(ids.map(id => nodeById.get(id)));
+    }
+    return out.sort((a,b)=>b.length-a.length);
+  }
+
+  function tick() {
+    if (!paused && nodes.length) simulate();
+    draw(); requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  function simulate() {
+    const personNodes = nodes.filter(n => n.type === 'person');
+
+    // Strong person-to-person repulsion so name cards do not sit on top of each other.
+    for (let i = 0; i < personNodes.length; i++) {
+      for (let j = i + 1; j < personNodes.length; j++) {
+        const a = personNodes[i], b = personNodes[j];
+        let dx = b.x - a.x, dy = b.y - a.y, d2 = dx*dx + dy*dy || 0.01;
+        const d = Math.sqrt(d2); dx /= d; dy /= d;
+        const min = params.nodeGap;
+        const force = Math.min(params.repulsionMax, (min * min) / d2) * params.repulsionStrength;
+        a.vx -= dx * force; a.vy -= dy * force;
+        b.vx += dx * force; b.vy += dy * force;
+      }
+    }
+
+    // Family links behave like springs. Family nodes act as small hubs between spouses/children.
+    for (const e of edges) {
+      const a = nodeById.get(e.a), b = nodeById.get(e.b); if (!a || !b) continue;
+      let dx = b.x - a.x, dy = b.y - a.y, d = Math.sqrt(dx*dx + dy*dy) || 1;
+      dx /= d; dy /= d;
+      const target = e.kind === 'child' ? params.childLength : params.spouseLength;
+      const f = (d - target) * params.springStrength;
+      a.vx += dx * f; a.vy += dy * f;
+      b.vx -= dx * f; b.vy -= dy * f;
+    }
+
+    // Gentle pull toward the origin prevents the whole graph drifting away forever.
+    for (const n of nodes) {
+      if (dragging === n) continue;
+      n.vx += -n.x * params.gravity;
+      n.vy += -n.y * params.gravity;
+      n.vx *= params.damping; n.vy *= params.damping;
+      n.x += Math.max(-params.maxVelocity, Math.min(params.maxVelocity, n.vx));
+      n.y += Math.max(-params.maxVelocity, Math.min(params.maxVelocity, n.vy));
+    }
+  }
+
+  function draw() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    ctx.clearRect(0,0,w,h); ctx.save(); ctx.translate(view.x, view.y); ctx.scale(view.k, view.k);
+    ctx.lineWidth = 1.5 / view.k;
+    for (const e of edges) {
+      const a = nodeById.get(e.a), b = nodeById.get(e.b); if (!a || !b) continue;
+      ctx.strokeStyle = e.kind === 'child' ? '#59667d' : '#7b6270';
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+    for (const n of nodes.filter(n=>n.type==='family')) drawFamily(n);
+    for (const n of nodes.filter(n=>n.type==='person')) drawPerson(n);
+    ctx.restore();
+  }
+
+  function drawPerson(n) {
+    const p = n.person, x = n.x - n.w/2, y = n.y - n.h/2;
+    const isSel = selected === n, isHover = hovered === n;
+    roundRect(x, y, n.w, n.h, 10);
+    ctx.fillStyle = p.sex === 'M' ? '#203a55' : p.sex === 'F' ? '#4a2b48' : '#263044';
+    ctx.fill(); ctx.strokeStyle = isSel ? '#ffd166' : isHover ? '#7cc7ff' : '#5d6b83'; ctx.lineWidth = (isSel ? 3 : 1.5) / view.k; ctx.stroke();
+    ctx.fillStyle = '#edf2ff'; ctx.font = `${13 / view.k}px system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const name = ellipsize(p.name, 20); ctx.fillText(name, n.x, n.y - 8);
+    ctx.fillStyle = '#a9b4c7'; ctx.font = `${10 / view.k}px system-ui, sans-serif`; ctx.fillText(ellipsize(years(p), 24), n.x, n.y + 12);
+  }
+  function drawFamily(n) {
+    ctx.save(); ctx.translate(n.x,n.y); ctx.rotate(Math.PI/4);
+    ctx.fillStyle = '#d8a657'; ctx.globalAlpha = 0.75; ctx.fillRect(-6,-6,12,12); ctx.restore(); ctx.globalAlpha = 1;
+  }
+  function roundRect(x,y,w,h,r) { ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+  function ellipsize(s, max) { s = s || ''; return s.length > max ? s.slice(0, max-1) + '…' : s; }
+
+  function screenToWorld(ev) {
+    const r = canvas.getBoundingClientRect();
+    return { x:(ev.clientX - r.left - view.x) / view.k, y:(ev.clientY - r.top - view.y) / view.k };
+  }
+  function hit(pt) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i]; if (n.type !== 'person') continue;
+      if (Math.abs(pt.x - n.x) <= n.w/2 && Math.abs(pt.y - n.y) <= n.h/2) return n;
+    }
+    return null;
+  }
+
+  canvas.addEventListener('mousedown', ev => {
+    const pt = screenToWorld(ev); dragging = hit(pt) || 'pan'; last = { x:ev.clientX, y:ev.clientY }; canvas.classList.add('dragging');
+    if (dragging && dragging !== 'pan') { selected = dragging; updateDetails(selected); }
+  });
+  window.addEventListener('mousemove', ev => {
+    const pt = screenToWorld(ev); hovered = hit(pt);
+    if (!dragging) return;
+    const dx = ev.clientX - last.x, dy = ev.clientY - last.y; last = { x:ev.clientX, y:ev.clientY };
+    if (dragging === 'pan') { view.x += dx; view.y += dy; }
+    else { dragging.x += dx / view.k; dragging.y += dy / view.k; dragging.vx = dragging.vy = 0; }
+  });
+  window.addEventListener('mouseup', () => { dragging = null; canvas.classList.remove('dragging'); });
+  canvas.addEventListener('click', ev => { const n = hit(screenToWorld(ev)); if (n) { selected = n; updateDetails(n); } });
+  canvas.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const r = canvas.getBoundingClientRect(); const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+    const before = { x:(mx - view.x) / view.k, y:(my - view.y) / view.k };
+    const factor = Math.exp(-ev.deltaY * 0.001); view.k = Math.max(0.08, Math.min(5, view.k * factor));
+    view.x = mx - before.x * view.k; view.y = my - before.y * view.k;
+  }, { passive:false });
+
+  function fit() {
+    const persons = nodes.filter(n => n.type === 'person'); if (!persons.length) return;
+    const minX = Math.min(...persons.map(n=>n.x-n.w/2)), maxX = Math.max(...persons.map(n=>n.x+n.w/2));
+    const minY = Math.min(...persons.map(n=>n.y-n.h/2)), maxY = Math.max(...persons.map(n=>n.y+n.h/2));
+    const pad = 70, cw = canvas.clientWidth, ch = canvas.clientHeight;
+    view.k = Math.max(0.08, Math.min(2, Math.min(cw / (maxX-minX+pad*2), ch / (maxY-minY+pad*2))));
+    view.x = cw/2 - ((minX+maxX)/2) * view.k; view.y = ch/2 - ((minY+maxY)/2) * view.k;
+  }
+
+  function updateDetails(n) {
+    if (!n) { details.className = 'card muted'; details.textContent = 'Select a person to see details.'; return; }
+    const p = n.person;
+    const spouseFamilies = p.fams.map(fid => ged.families.get(fid)).filter(Boolean);
+    const childFamilies = p.famc.map(fid => ged.families.get(fid)).filter(Boolean);
+    const spouses = spouseFamilies.flatMap(f => [f.husband, f.wife].filter(id => id && id !== p.id)).map(nameOf).filter(Boolean);
+    const children = spouseFamilies.flatMap(f => f.children).map(nameOf).filter(Boolean);
+    const parents = childFamilies.flatMap(f => [f.husband, f.wife]).map(nameOf).filter(Boolean);
+    details.className = 'card';
+    details.innerHTML = `
+      <div class="name">${esc(p.name)}</div>
+      <div class="row muted">${esc(p.id)} ${p.sex ? '· ' + esc(p.sex) : ''}</div>
+      ${line('Born', [p.birth?.date, p.birth?.place].filter(Boolean).join(' · '))}
+      ${line('Died', [p.death?.date, p.death?.place].filter(Boolean).join(' · '))}
+      ${line('Parents', parents.join(', '))}
+      ${line('Spouse(s)', spouses.join(', '))}
+      ${line('Children', children.join(', '))}
+      ${p.notes?.length ? `<hr><div class="row"><strong>Notes</strong><br>${esc(p.notes.join('\n\n')).replace(/\n/g,'<br>')}</div>` : ''}`;
+  }
+  function nameOf(id) { return ged.people.get(id)?.name; }
+  function line(k, v) { return v ? `<div class="row"><strong>${k}:</strong> ${esc(v)}</div>` : ''; }
+  function esc(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files[0]; if (!file) return;
+    const text = await file.text();
+    ged = parseGedcom(text); resetLayout(); populateSearch();
+    stats.innerHTML = `<span>People</span><strong>${ged.people.size}</strong><span>Families</span><strong>${ged.families.size}</strong><span>Edges</span><strong>${edges.length}</strong>`;
+    searchInput.disabled = false;
+  });
+  function populateSearch() {
+    peopleList.innerHTML = [...ged.people.values()].sort((a,b)=>a.name.localeCompare(b.name)).map(p => `<option value="${esc(p.name)}" data-id="${esc(p.id)}"></option>`).join('');
+  }
+  searchInput.addEventListener('change', () => {
+    const q = searchInput.value.trim().toLowerCase(); if (!q) return;
+    const p = [...ged.people.values()].find(p => p.name.toLowerCase() === q) || [...ged.people.values()].find(p => p.name.toLowerCase().includes(q));
+    if (!p) return; selected = nodeById.get(p.id); updateDetails(selected); centerOn(selected);
+  });
+  function centerOn(n) { if (!n) return; view.x = canvas.clientWidth/2 - n.x * view.k; view.y = canvas.clientHeight/2 - n.y * view.k; }
+  fitBtn.addEventListener('click', fit);
+  resetBtn.addEventListener('click', resetLayout);
+  defaultsBtn.addEventListener('click', () => { resetParams(); });
+  shakeBtn.addEventListener('click', shakeLayout);
+  pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? 'Resume' : 'Pause'; });
+})();
+</script>
+</body>
+</html>
